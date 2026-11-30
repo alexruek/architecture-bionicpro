@@ -11,6 +11,7 @@ from conftest import ROOT
 DIAGRAMS = {
     "bionicpro-c4-security.drawio": ("bionicpro-auth", "Keycloak", "Redis", "OpenLDAP", "Яндекс ID", "IdP других стран"),
     "bionicpro-c4-reports.drawio": ("reports-api", "ClickHouse", "Airflow", "БД CRM", "БД телеметрии", "bionicpro-auth"),
+    "bionicpro-c4-reports-cdn.drawio": ("reports-api", "MinIO", "CDN", "Nginx", "ClickHouse", "bionicpro-auth"),
 }
 STATUS_STROKES = ("strokeColor=#E8590C;strokeWidth=3;", "strokeColor=#F59F00;strokeWidth=3;")
 
@@ -107,3 +108,13 @@ def test_required_containers_present(objects, diagram):
 
 def test_all_diagrams_are_checked():
     assert {p.name for p in (ROOT / "diagrams").glob("*.drawio")} == set(DIAGRAMS)
+
+
+def test_cdn_diagram_marks_only_task3_changes():
+    tree = ET.parse(ROOT / "diagrams" / "bionicpro-c4-reports-cdn.drawio")
+    marked = {o.get("id"): o.get("c4Status") for o in tree.getroot().iter("object")
+              if o.get("c4Status") and o.get("legend") != "1"}
+    assert marked == {"cdn": "new", "minio": "new", "frontend": "changed", "reports": "changed"}
+    edges = {(o.find("mxCell").get("source"), o.find("mxCell").get("target"))
+             for o in tree.getroot().iter("object") if o.find("mxCell").get("edge") == "1"}
+    assert {("frontend", "cdn"), ("cdn", "minio"), ("reports", "minio"), ("reports", "clickhouse")} <= edges
