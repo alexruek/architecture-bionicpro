@@ -81,6 +81,7 @@ services:
     depends_on:
       - redis
       - keycloak
+      - reports-api
   frontend:
     build:
       context: ./frontend
@@ -89,3 +90,114 @@ services:
       - "3000:3000"
     depends_on:
       - bionicpro-auth
+  # Задание 2. Источники данных для отчетов, OLAP и ETL.
+  crm-db:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: crm
+      POSTGRES_USER: crm_admin
+      POSTGRES_PASSWORD: crm_admin_password
+    volumes:
+      - ./crm-db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crm_admin -d crm"]
+      interval: 5s
+      retries: 20
+  telemetry-db:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: telemetry_admin
+      POSTGRES_PASSWORD: telemetry_admin_password
+    volumes:
+      - ./telemetry-db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "5435:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry_admin -d telemetry"]
+      interval: 5s
+      retries: 20
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    volumes:
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+      - ./clickhouse/users.d/reports-users.xml:/etc/clickhouse-server/users.d/reports-users.xml:ro
+    ports:
+      - "8123:8123"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8123/ping"]
+      interval: 5s
+      retries: 30
+  airflow-db:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      retries: 20
+  airflow:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    command: standalone
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+      AIRFLOW_CONN_CRM_DB: postgresql://etl_reader:etl_reader_password@crm-db:5432/crm
+      AIRFLOW_CONN_TELEMETRY_DB: postgresql://etl_reader:etl_reader_password@telemetry-db:5432/telemetry
+      AIRFLOW_CONN_CLICKHOUSE_REPORTS: clickhouse://airflow_etl:airflow_etl_password@clickhouse:8123/reports
+      REPORTS_ETL_SCHEDULE: "@daily"
+      REPORTS_ETL_START_DATE: "2026-11-20"
+      REPORTS_ETL_BATCH_SIZE: "50000"
+      REPORTS_SLOW_RESPONSE_MS: "100"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+    ports:
+      - "8081:8080"
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+      crm-db:
+        condition: service_healthy
+      telemetry-db:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+  reports-api:
+    build:
+      context: ./reports-api
+      dockerfile: Dockerfile
+    environment:
+      KEYCLOAK_PUBLIC_URL: http://localhost:8080
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      KEYCLOAK_REALM: reports-realm
+      TOKEN_AUDIENCE: reports-api
+      TOKEN_AUTHORIZED_PARTY: bionicpro-auth
+      REQUIRED_ROLE: prothetic_user
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: reports_api
+      CLICKHOUSE_PASSWORD: reports_api_password
+      CLICKHOUSE_DATABASE: reports
+      REPORT_DEFAULT_PERIOD_DAYS: "30"
+      REPORT_MAX_PERIOD_DAYS: "366"
+      SLOW_RESPONSE_MS: "100"
+    ports:
+      - "8001:8000"
+    depends_on:
+      - clickhouse
+      - keycloak
