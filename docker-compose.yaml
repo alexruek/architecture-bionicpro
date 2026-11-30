@@ -201,3 +201,36 @@ services:
     depends_on:
       - clickhouse
       - keycloak
+  # Задание 3. Объектное хранилище готовых отчетов и CDN.
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server --console-address ":9001" /data
+    environment:
+      MINIO_ROOT_USER: minio_user
+      MINIO_ROOT_PASSWORD: minio_password
+    volumes:
+      - minio_storage:/data
+    # S3 API (9000) доступен только во внутренней сети стенда, наружу опубликована консоль.
+    ports:
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      retries: 20
+  minio-init:
+    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    entrypoint: ["/bin/sh", "/init/init.sh"]
+    environment:
+      MINIO_URL: http://minio:9000
+      MINIO_ROOT_USER: minio_user
+      MINIO_ROOT_PASSWORD: minio_password
+      REPORTS_BUCKET: bionicpro-reports
+      REPORTS_API_ACCESS_KEY: reports_api
+      REPORTS_API_SECRET_KEY: reports_api_s3_password
+    volumes:
+      - ./minio:/init:ro
+    depends_on:
+      minio:
+        condition: service_healthy
+volumes:
+  minio_storage: {}

@@ -1,0 +1,10 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-old-reports",
+      "Status": "Enabled",
+      "Filter": {},
+      "Expiration": {"Days": 7}
+    }
+  ]
+}
