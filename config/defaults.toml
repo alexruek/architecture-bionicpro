@@ -59,6 +59,8 @@ audience = "reports-api"
 required_role = "prothetic_user"
 default_period_days = 30
 max_period_days = 366
+# Как долго reports-api помнит версию витрины (обработанные сутки и время их сборки).
+mart_state_ttl_seconds = 60
 
 [crm_db]
 image = "postgres:14"
@@ -88,3 +90,20 @@ schedule = "@daily"
 start_date = "2026-11-20"
 slow_response_ms = 100
 etl_batch_size = 50000
+
+[minio]
+image = "minio/minio:RELEASE.2025-04-22T22-12-26Z"
+mc_image = "minio/mc:RELEASE.2025-04-16T18-13-26Z"
+endpoint_url = "http://minio:9000"
+console_port = 9001
+bucket = "bionicpro-reports"
+api_user = "reports_api"
+object_expiration_days = 7
+
+[cdn]
+image = "nginx:1.28-alpine"
+host_port = 8090
+public_url = "http://localhost:8090/reports"
+link_ttl_seconds = 300
+cache_valid_minutes = 60
+cache_max_size = "1g"
