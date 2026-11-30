@@ -137,3 +137,109 @@ grep -o '"[*]\{10\}"' keycloak/keycloak-results-export.json | wc -l
 ```
 
 Ожидаемый результат: файл создан, секреты клиентов, LDAP и Яндекса замаскированы: команда выводит ненулевое число замаскированных значений.
+
+## Задание 2. Разработка сервиса отчетов
+
+### 1. Автотесты
+
+```bash
+. .venv/bin/activate
+pip install -r tests/requirements.txt -r reports-api/requirements-dev.txt -r airflow/requirements-dev.txt
+pytest -q
+(cd reports-api && pytest -q)
+(cd airflow && pytest -q)
+```
+
+Ожидаемый результат: все команды завершаются строкой `passed` без `failed` и `error`. В `airflow` тест структуры DAG (`tests/test_dag.py`) выполняется, только если установлен Apache Airflow, иначе он отмечен как `skipped`. DAG в контейнере проверяется в разделе 3.
+
+Что проверяют тесты:
+
+- `tests/` - переменные окружения reports-api и Airflow, образы, пароли и права пользователей ClickHouse и ролей источников совпадают между `docker-compose.yaml`, SQL-скриптами, `clickhouse/users.d/reports-users.xml` и `config/defaults.toml`; ключ сортировки витрины начинается с `username`; в OLAP не копируются контакты; у access_token есть audience reports-api; фронтенд не передает логин в запрос отчета; клиенты CRM есть в realm или LDAP; диаграмма отчетов соответствует легенде.
+- `reports-api/tests/` - 401 без токена, с чужой подписью, истекшим сроком, другим issuer, audience или клиентом; 403 без роли и при запросе чужого отчета, в том числе для администратора; период обрезается обработанными сутками, 409 для необработанного периода, 422 для неверного периода; итоги за период по суточным строкам витрины.
+- `airflow/tests/` - срез CRM без контактов, загрузка телеметрии за сутки UTC порциями и повторно без дублей, остановка при расхождении числа строк, отметка суток только после сборки витрины, расписание и порядок задач DAG.
+
+### 2. Запуск стенда
+
+В realm добавлен маппер audience для reports-api, поэтому БД Keycloak пересоздается, а OTP нужно настроить заново.
+
+```bash
+docker compose down
+rm -rf postgres-keycloak-data
+docker compose up -d --build
+docker compose ps
+```
+
+Ожидаемый результат: кроме сервисов задания 1 запущены `crm-db`, `telemetry-db`, `clickhouse`, `airflow-db`, `airflow`, `reports-api`; у `crm-db`, `telemetry-db`, `clickhouse`, `airflow-db` статус `healthy`.
+
+Источники данных:
+
+```bash
+docker compose exec crm-db psql -U crm_admin -d crm -c "select c.username, p.serial_number, p.model from prostheses p join customers c on c.id = p.customer_id order by 2;"
+docker compose exec telemetry-db psql -U telemetry_admin -d telemetry -c "select prosthesis_serial, count(*), min(event_time)::date, max(event_time)::date from prosthesis_events group by 1 order by 1;"
+```
+
+Ожидаемый результат: в CRM шесть протезов `BP-0001`-`BP-0006`, у `prothetic1` два протеза. В телеметрии события пяти протезов за 14 прошедших суток и текущие сутки, у `BP-0004` событий нет.
+
+### 3. Airflow DAG
+
+```bash
+docker compose exec airflow airflow dags list-import-errors
+docker compose exec airflow airflow dags list-runs -d reports_mart -o table
+```
+
+Ожидаемый результат: `No data found` для ошибок импорта. Запуски типа scheduled с даты начала из `config/defaults.toml` до вчерашних суток, все в состоянии `success`. Первый проход по всем суткам занимает несколько минут.
+
+Веб-интерфейс: http://localhost:8081 (admin / admin), DAG `reports_mart` активен, в Graph три задачи: `load_crm_snapshot` и `load_telemetry` перед `build_mart`. В логе `build_mart` строка `Returned value was: 5` для суток с телеметрией.
+
+### 4. Витрина в ClickHouse
+
+Запросы выполняются от пользователя reports-api.
+
+```bash
+CH="curl -s -u reports_api:reports_api_password http://localhost:8123/ --data-binary"
+$CH "SELECT report_date, rows_count FROM reports.mart_loaded_days FINAL ORDER BY report_date FORMAT PrettyCompact"
+$CH "SELECT username, prosthesis_serial, report_date, events_count, round(avg_response_ms, 1) AS avg_ms, slow_events_count FROM reports.user_prosthesis_daily FINAL WHERE username = 'prothetic1' ORDER BY report_date DESC, prosthesis_serial LIMIT 4 FORMAT PrettyCompact"
+$CH "SELECT count() FROM reports.crm_customers"
+```
+
+Ожидаемый результат: в `mart_loaded_days` сутки с даты начала до вчерашних, для суток с телеметрией `rows_count` 5. У `prothetic1` строки по `BP-0001` и `BP-0002`, по 288 событий за полные сутки. Последний запрос завершается ошибкой `Code: 497` (ACCESS_DENIED): срез CRM пользователю reports-api недоступен.
+
+### 5. Доступ к API без аутентификации
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/api/reports
+curl -s -i http://localhost:8001/reports | head -1
+curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer abc" http://localhost:8001/reports
+```
+
+Ожидаемый результат: `401`, `HTTP/1.1 401 Unauthorized`, `401`.
+
+### 6. Отчет в UI
+
+1. Открыть http://localhost:3000 в окне инкогнито, войти `prothetic1` / `prothetic123`, настроить OTP.
+2. Нажать Download Report без дат. Ожидаемый результат: отчет по `BP-0001` и `BP-0002` с итогами и таблицей по суткам, период заканчивается вчерашними сутками, над таблицами предупреждение, что запрошенный период обработан не полностью (по умолчанию период начинается раньше даты начала DAG).
+3. Указать From и To внутри обработанного периода, нажать Download Report. Ожидаемый результат: отчет без предупреждения.
+4. Указать To - сегодняшнюю дату. Ожидаемый результат: отчет до вчерашних суток и предупреждение о необработанном периоде.
+5. Указать From и To - завтрашнюю дату. Ожидаемый результат: ошибка `requested period is not processed yet. Data is processed up to <вчерашние сутки>.`
+6. Нажать Save as JSON. Ожидаемый результат: скачан файл `report-prothetic1-<from>-<to>.json`.
+
+```bash
+docker compose logs reports-api | grep "report for"
+```
+
+Ожидаемый результат: строки `report for prothetic1: <from>..<to>, <N> rows`.
+
+### 7. Только собственный отчет
+
+1. Под `prothetic1` в DevTools, Console выполнить:
+
+```js
+fetch('/api/reports?username=prothetic2').then(r => r.status)
+fetch('/api/reports?username=prothetic1').then(r => r.status)
+```
+
+Ожидаемый результат: `403` и `200`. В логе reports-api строка `user prothetic1 requested report of prothetic2`.
+
+2. Выйти и войти `user1` / `password123` (роль `user`). Download Report. Ожидаемый результат: ошибка `report is available only to prosthesis users.`
+3. Войти `prothetic3` / `prothetic123`. Ожидаемый результат: `No prosthesis data for this period.` (передача телеметрии отключена).
+4. Войти `john.doe` / `password` (LDAP). Ожидаемый результат: отчет по `BP-0005`.

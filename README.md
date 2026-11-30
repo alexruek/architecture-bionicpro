@@ -12,17 +12,30 @@
 
 Архитектура: `diagrams/bionicpro-c4-security.drawio`, решения и разбор противоречий задания: `docs/decisions.md`, проверка: `docs/checks.md`.
 
+## Задание 2. Разработка сервиса отчетов
+
+- DAG `reports_mart` в Airflow раз в сутки забирает срез клиентов и протезов из CRM и события телеметрии за прошедшие сутки, загружает их в ClickHouse и собирает витрину `reports.user_prosthesis_daily`: агрегаты телеметрии по протезу за сутки вместе с данными клиента.
+- Сервис reports-api отдает `GET /reports` только владельцу протезов: пользователь определяется по access_token, который передает bionicpro-auth. Отчет читается из витрины и только за сутки, которые уже обработал Airflow.
+- В веб-приложении кнопка Download Report с выбором периода, просмотром и сохранением отчета.
+
+Архитектура: `diagrams/bionicpro-c4-reports.drawio`, решения: `docs/decisions.md`, проверка: `docs/checks.md`.
+
 ## Структура репозитория
 
 | Путь | Назначение |
 | --- | --- |
+| `airflow/` | Образ Airflow, DAG витрины отчетов и тесты шагов ETL |
 | `bionicpro-auth/` | Сервис входа и сессий (Python, FastAPI) и его тесты |
+| `clickhouse/` | Схема OLAP-хранилища отчетов и пользователи ClickHouse |
 | `config/defaults.toml` | Параметры по умолчанию стенда |
+| `crm-db/` | Схема и демонстрационные данные CRM |
 | `diagrams/` | Диаграммы C4 в draw.io |
 | `docs/` | Решения и инструкции по проверке |
 | `frontend/` | Веб-приложение отчетов (React) и конфигурация nginx |
 | `keycloak/` | Образ Keycloak с провайдером Яндекс ID, realm для импорта и экспорт после настройки |
 | `ldap/` | Пользователи и группы каталога представительства |
+| `reports-api/` | Сервис отчетов (Python, FastAPI) и его тесты |
+| `telemetry-db/` | Схема и демонстрационные данные телеметрии протезов |
 | `tests/` | Тесты согласованности конфигураций и диаграмм |
 
 ## Запуск
@@ -31,12 +44,14 @@
 docker compose up -d --build
 ```
 
-Приложение: http://localhost:3000, Keycloak: http://localhost:8080. Перед первым запуском нужен файл `.env` с данными приложения Яндекс ID, порядок описан в `docs/checks.md`.
+Приложение: http://localhost:3000, Keycloak: http://localhost:8080, Airflow: http://localhost:8081. Перед первым запуском нужен файл `.env` с данными приложения Яндекс ID, порядок описан в `docs/checks.md`.
 
 ## Тесты
 
 ```bash
-pip install -r tests/requirements.txt -r bionicpro-auth/requirements-dev.txt
+pip install -r tests/requirements.txt -r bionicpro-auth/requirements-dev.txt -r reports-api/requirements-dev.txt -r airflow/requirements-dev.txt
 pytest -q
 (cd bionicpro-auth && pytest -q)
+(cd reports-api && pytest -q)
+(cd airflow && pytest -q)
 ```
