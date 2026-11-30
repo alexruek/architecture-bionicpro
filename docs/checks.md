@@ -227,7 +227,7 @@ curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer abc" http://l
 docker compose logs reports-api | grep "report for"
 ```
 
-Ожидаемый результат: строки `report for prothetic1: <from>..<to>, <N> rows`.
+Ожидаемый результат: строки `report for prothetic1: <from>..<to>, data version <версия>, generated` (после задания 3 повторный запрос того же периода дает `found in storage`, подробнее в разделе задания 3).
 
 ### 7. Только собственный отчет
 
@@ -243,3 +243,125 @@ fetch('/api/reports?username=prothetic1').then(r => r.status)
 2. Выйти и войти `user1` / `password123` (роль `user`). Download Report. Ожидаемый результат: ошибка `report is available only to prosthesis users.`
 3. Войти `prothetic3` / `prothetic123`. Ожидаемый результат: `No prosthesis data for this period.` (передача телеметрии отключена).
 4. Войти `john.doe` / `password` (LDAP). Ожидаемый результат: отчет по `BP-0005`.
+
+## Задание 3. Снижение нагрузки на базу данных
+
+### 1. Автотесты
+
+```bash
+. .venv/bin/activate
+pip install -r tests/requirements.txt -r reports-api/requirements-dev.txt
+pytest -q
+(cd reports-api && pytest -q)
+```
+
+Ожидаемый результат: обе команды завершаются строкой `passed` без `failed` и `error`.
+
+Что проверяют тесты:
+
+- `tests/` - образы MinIO, mc и Nginx, переменные reports-api и `minio-init` совпадают с `config/defaults.toml`; порт S3 API не опубликован; права учетной записи reports-api ограничены бакетом отчетов; анонимно разрешено только чтение объектов без листинга; срок lifecycle-правила; в конфигурации Nginx проверка подписи с тем же секретом, что у reports-api, ключ кеша без параметров подписи, срок кеша, `Cache-Control` браузера и CORS только для фронтенда; фронтенд загружает отчет без cookie; диаграмма соответствует легенде.
+- `reports-api/tests/` - первый запрос собирает отчет и записывает его в хранилище, повторный отдает ссылку без чтения витрины; новая версия данных дает новый объект, старый не перезаписывается; состояние витрины читается не чаще времени жизни; ключ не содержит логина и различается у пользователей; подпись ссылки совпадает с формулой `secure_link_md5`; 503 при недоступном хранилище без чтения витрины; отклоненные запросы не обращаются к хранилищу.
+
+### 2. Запуск стенда
+
+```bash
+docker compose up -d --build
+docker compose ps -a minio minio-init cdn reports-api
+docker compose logs minio-init | tail -3
+```
+
+Ожидаемый результат: `minio` в состоянии `healthy`, `minio-init` завершен с кодом 0 (`Exited (0)`), `cdn` и `reports-api` в состоянии `running`. Последняя строка лога `minio-init`: `minio is ready: bucket bionicpro-reports`.
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:9000/minio/health/live
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8090/
+```
+
+Ожидаемый результат: `000` (S3 API наружу не опубликован) и `404` (CDN отвечает, но вне пути отчетов ничего не отдает). Консоль MinIO: http://localhost:9001 (minio_user / minio_password).
+
+### 3. Настройки MinIO
+
+```bash
+docker compose run --rm --entrypoint sh minio-init -c '
+  mc alias set local "$MINIO_URL" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+  mc anonymous get-json "local/$REPORTS_BUCKET"
+  mc ilm rule ls "local/$REPORTS_BUCKET"
+  mc admin user info local "$REPORTS_API_ACCESS_KEY"'
+```
+
+Ожидаемый результат: анонимная политика содержит только `s3:GetObject` на `arn:aws:s3:::bionicpro-reports/*`; одно правило `expire-old-reports` со сроком из `config/defaults.toml`; у пользователя `reports_api` статус `enabled` и политика `reports-api-rw`.
+
+### 4. Отчет через S3 и CDN
+
+1. Открыть http://localhost:3000 в окне инкогнито, войти `prothetic1` / `prothetic123`. DevTools, Network, включить Preserve log.
+2. Нажать Download Report. Ожидаемый результат: отчет показан, в Network два запроса:
+   - `GET /api/reports` - 200, в ответе `url` вида `http://localhost:8090/reports/<32 hex>/<16 hex>/<from>_<to>.json?md5=...&expires=...`, `cached: false`; логина `prothetic1` в `url` нет;
+   - `GET http://localhost:8090/reports/...` - 200, заголовки `X-Cache-Status: MISS`, `Cache-Control: private, max-age=...`, `Access-Control-Allow-Origin: http://localhost:3000`, в запросе нет cookie.
+3. Нажать Download Report еще раз. Ожидаемый результат: `GET /api/reports` с `cached: true` и тем же путем в `url`, но другими `md5` и `expires`; запрос к CDN с `X-Cache-Status: HIT`.
+
+```bash
+docker compose logs reports-api | grep "report for" | tail -2
+docker compose run --rm --entrypoint sh minio-init -c '
+  mc alias set local "$MINIO_URL" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null
+  mc ls -r "local/$REPORTS_BUCKET"'
+```
+
+Ожидаемый результат: строки `... data version <версия>, generated` и `... data version <версия>, found in storage`; в бакете объект `<32 hex>/<16 hex>/<from>_<to>.json`.
+
+### 5. Снижение нагрузки на ClickHouse
+
+1. Под `prothetic1` нажать Download Report пять раз подряд без изменения дат (в пределах `mart_state_ttl_seconds` из `config/defaults.toml`).
+2. Сразу после этого посчитать запросы reports-api к ClickHouse за последние две минуты:
+
+```bash
+docker compose exec clickhouse clickhouse-client -q "SYSTEM FLUSH LOGS"
+docker compose exec clickhouse clickhouse-client -q "
+  SELECT countIf(query LIKE '%FROM user_prosthesis_daily%') AS mart_reads,
+         countIf(query LIKE '%FROM mart_loaded_days%') AS state_reads
+  FROM system.query_log
+  WHERE user = 'reports_api' AND type = 'QueryFinish' AND event_time > now() - INTERVAL 2 MINUTE
+  FORMAT PrettyCompact"
+```
+
+Ожидаемый результат: `mart_reads` не больше 1 (0, если отчет за этот период уже собран в разделе 4), `state_reads` не больше 1. До задания 3 каждый из пяти запросов читал витрину.
+
+### 6. Подпись и срок ссылки
+
+Скопировать `url` из ответа `GET /api/reports` (DevTools, Network, Response):
+
+```bash
+URL='<url из ответа>'
+curl -s -o /dev/null -D - "$URL" | grep -iE "^HTTP|x-cache-status"
+curl -s -o /dev/null -w "%{http_code}\n" "${URL%%\?*}"
+curl -s -o /dev/null -w "%{http_code}\n" "${URL/md5=/md5=A}"
+curl -s -o /dev/null -w "%{http_code}\n" -X PUT --data x "$URL"
+```
+
+Ожидаемый результат: `HTTP/1.1 200 OK` и `X-Cache-Status: HIT`; `403` без подписи; `403` с измененной подписью; `404` для записи через CDN. Через время дольше `link_ttl_seconds` из `config/defaults.toml` тот же `$URL` отвечает `410`.
+
+### 7. Обновление данных и кеша CDN
+
+Пересобрать последние обработанные сутки, как после исправления данных:
+
+```bash
+DAY=$(python3 -c "import datetime; print(datetime.date.today() - datetime.timedelta(days=1))")
+docker compose exec airflow airflow tasks clear reports_mart -t build_mart -s "$DAY" -e "$DAY" -y
+docker compose exec airflow airflow dags list-runs -d reports_mart -o table | head -4
+```
+
+Дождаться состояния `success` у запуска за `$DAY`, подождать дольше `mart_state_ttl_seconds` и нажать Download Report.
+
+Ожидаемый результат: в ответе `GET /api/reports` новое значение `data_version`, `cached: false`, в `url` новый средний сегмент пути; запрос к CDN с `X-Cache-Status: MISS`, повторный - `HIT`. В бакете рядом со старым объектом появился новый, старый не изменился.
+
+### 8. Недоступность MinIO
+
+```bash
+docker compose stop minio
+curl -s -o /dev/null -D - "$URL" | grep -iE "^HTTP|x-cache-status"
+```
+
+Ожидаемый результат (пока ссылка из раздела 6 не истекла): `HTTP/1.1 200 OK`, отчет отдан из кеша CDN. В UI выбрать новый период и нажать Download Report: ошибка `object storage is unavailable.` В логе reports-api строка `object storage is unavailable`, запроса к витрине нет.
+
+```bash
+docker compose start minio
+```
