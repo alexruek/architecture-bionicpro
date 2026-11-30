@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<!-- Учетные записи ClickHouse с минимальными правами.
+     airflow_etl загружает данные в базу reports, reports_api только читает витрину. -->
+<clickhouse>
+    <users>
+        <airflow_etl>
+            <password_sha256_hex>145f7107c510b026f8654e19400a1467072f82c450bbf9a43ab25a69f7eecaf7</password_sha256_hex>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT SELECT, INSERT, TRUNCATE, ALTER DELETE ON reports.*</query>
+            </grants>
+        </airflow_etl>
+        <reports_api>
+            <password_sha256_hex>8d9dd12050d6982d2813f446c5ea19c50a9046b6ccccc99d9ad99c8895ced4dc</password_sha256_hex>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT SELECT ON reports.user_prosthesis_daily</query>
+                <query>GRANT SELECT ON reports.mart_loaded_days</query>
+            </grants>
+        </reports_api>
+    </users>
+</clickhouse>
