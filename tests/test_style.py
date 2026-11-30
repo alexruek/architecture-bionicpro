@@ -4,7 +4,7 @@ import subprocess
 
 from conftest import ROOT
 
-TEXT_SUFFIXES = {".md", ".py", ".ts", ".tsx", ".json", ".yaml", ".yml", ".toml", ".conf", ".drawio", ".ldif", ".txt", ".ini", ""}
+TEXT_SUFFIXES = {".md", ".py", ".ts", ".tsx", ".json", ".yaml", ".yml", ".toml", ".conf", ".drawio", ".ldif", ".txt", ".ini", ".sql", ".xml", ""}
 
 
 def _tracked_files():

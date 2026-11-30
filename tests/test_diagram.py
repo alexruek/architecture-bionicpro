@@ -7,13 +7,22 @@ import pytest
 
 from conftest import ROOT
 
-DIAGRAM = ROOT / "diagrams" / "bionicpro-c4-security.drawio"
+# Диаграмма и контейнеры, которые на ней обязательны.
+DIAGRAMS = {
+    "bionicpro-c4-security.drawio": ("bionicpro-auth", "Keycloak", "Redis", "OpenLDAP", "Яндекс ID", "IdP других стран"),
+    "bionicpro-c4-reports.drawio": ("reports-api", "ClickHouse", "Airflow", "БД CRM", "БД телеметрии", "bionicpro-auth"),
+}
 STATUS_STROKES = ("strokeColor=#E8590C;strokeWidth=3;", "strokeColor=#F59F00;strokeWidth=3;")
 
 
+@pytest.fixture(scope="module", params=sorted(DIAGRAMS))
+def diagram(request):
+    return ROOT / "diagrams" / request.param
+
+
 @pytest.fixture(scope="module")
-def objects():
-    tree = ET.parse(DIAGRAM)
+def objects(diagram):
+    tree = ET.parse(diagram)
     # Схема хранится несжатой: внутри diagram сразу mxGraphModel.
     assert tree.getroot().find("diagram/mxGraphModel") is not None
     return tree.getroot().findall(".//object")
@@ -37,8 +46,8 @@ def _legend(objects, **attrs):
     raise AssertionError(f"legend has no sample for {attrs}")
 
 
-def test_text_style_rules():
-    text = DIAGRAM.read_text(encoding="utf-8")
+def test_text_style_rules(diagram):
+    text = diagram.read_text(encoding="utf-8")
     assert "\u0451" not in text and "\u0401" not in text
     assert "\u2014" not in text
     assert "&lt;b&gt;" not in text and "<b>" not in text
@@ -73,8 +82,8 @@ def test_status_markers_follow_legend(objects):
             assert not any(m in style for m in marker.values()), obj.get("id")
 
 
-def test_edges_follow_legend(objects):
-    ids = {o.get("id") for o in objects} | {c.get("id") for c in ET.parse(DIAGRAM).getroot().iter("mxCell")}
+def test_edges_follow_legend(objects, diagram):
+    ids = {o.get("id") for o in objects} | {c.get("id") for c in ET.parse(diagram).getroot().iter("mxCell")}
     edges = [o for o in objects if o.find("mxCell").get("edge") == "1"]
     used = set()
     for obj in edges:
@@ -90,7 +99,11 @@ def test_edges_follow_legend(objects):
     assert used == {"sync", "redirect"}
 
 
-def test_required_containers_present(objects):
+def test_required_containers_present(objects, diagram):
     labels = " ".join(o.get("label", "") for o in objects)
-    for name in ("bionicpro-auth", "Keycloak", "Redis", "OpenLDAP", "Яндекс ID", "IdP других стран"):
+    for name in DIAGRAMS[diagram.name]:
         assert name in labels, name
+
+
+def test_all_diagrams_are_checked():
+    assert {p.name for p in (ROOT / "diagrams").glob("*.drawio")} == set(DIAGRAMS)
