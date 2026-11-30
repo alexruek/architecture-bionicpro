@@ -1,6 +1,6 @@
 # Параметры по умолчанию для локального стенда BionicPRO.
-# docker-compose.yaml, keycloak/realm-export.json и frontend/nginx.conf
-# содержат эти значения буквально, совпадение проверяют тесты в tests/.
+# docker-compose.yaml, keycloak/realm-export.json, frontend/nginx.conf, SQL-скрипты
+# и конфигурация ClickHouse содержат эти значения буквально, совпадение проверяют тесты в tests/.
 
 [keycloak]
 image = "quay.io/keycloak/keycloak:21.1"
@@ -54,3 +54,37 @@ providers_version = "1.0.49"
 
 [reports_api]
 upstream_url = "http://reports-api:8000"
+host_port = 8001
+audience = "reports-api"
+required_role = "prothetic_user"
+default_period_days = 30
+max_period_days = 366
+
+[crm_db]
+image = "postgres:14"
+database = "crm"
+etl_user = "etl_reader"
+
+[telemetry_db]
+image = "postgres:14"
+database = "telemetry"
+etl_user = "etl_reader"
+
+[clickhouse]
+image = "clickhouse/clickhouse-server:24.8"
+http_url = "http://clickhouse:8123"
+database = "reports"
+etl_user = "airflow_etl"
+api_user = "reports_api"
+mart_table = "user_prosthesis_daily"
+loaded_days_table = "mart_loaded_days"
+stage_ttl_days = 90
+
+[airflow]
+image = "apache/airflow:2.10.5-python3.12"
+web_port = 8081
+dag_id = "reports_mart"
+schedule = "@daily"
+start_date = "2026-11-20"
+slow_response_ms = 100
+etl_batch_size = 50000
