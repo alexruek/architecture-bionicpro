@@ -36,3 +36,84 @@ export async function logout(): Promise<void> {
 export async function apiGet(path: string): Promise<Response> {
   return fetch(`/api${path}`, withSession);
 }
+
+export interface ReportPeriod {
+  from: string | null;
+  to: string | null;
+}
+
+export interface ReportDay {
+  date: string;
+  events_count: number;
+  movement_counts: Record<string, number>;
+  avg_response_ms: number;
+  p95_response_ms: number;
+  max_response_ms: number;
+  slow_events_count: number;
+  errors_count: number;
+  avg_myo_amplitude_uv: number;
+  min_battery_level: number;
+  avg_battery_level: number;
+}
+
+export interface ProsthesisReport {
+  serial_number: string;
+  model: string;
+  summary: {
+    days_with_data: number;
+    events_count: number;
+    movement_counts: Record<string, number>;
+    avg_response_ms: number | null;
+    max_p95_response_ms: number;
+    max_response_ms: number;
+    slow_events_count: number;
+    slow_events_share: number | null;
+    errors_count: number;
+    min_battery_level: number;
+  };
+  days: ReportDay[];
+}
+
+export interface Report {
+  username: string;
+  customer_name: string | null;
+  generated_at: string;
+  period: ReportPeriod;
+  requested_period: ReportPeriod;
+  processed_period: ReportPeriod;
+  complete: boolean;
+  slow_response_threshold_ms: number;
+  prostheses: ProsthesisReport[];
+}
+
+export type ReportResult =
+  | { kind: 'ok'; report: Report }
+  | { kind: 'unauthenticated' }
+  | { kind: 'error'; status: number; message: string; processed?: ReportPeriod };
+
+// Отчет строится сервисом reports-api из готовой витрины. Пользователь
+// определяется по сессии на сервере, поэтому логин в запрос не передается.
+export async function fetchReport(from?: string, to?: string): Promise<ReportResult> {
+  const params = new URLSearchParams();
+  if (from) {
+    params.set('from', from);
+  }
+  if (to) {
+    params.set('to', to);
+  }
+  const query = params.toString();
+  const response = await apiGet(`/reports${query ? `?${query}` : ''}`);
+  if (response.status === 401) {
+    return { kind: 'unauthenticated' };
+  }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return {
+      kind: 'error',
+      status: response.status,
+      message: typeof body.detail === 'string' ? body.detail : `Report request failed: ${response.status}`,
+      processed: body.processed_period,
+    };
+  }
+  return { kind: 'ok', report: body as Report };
+}

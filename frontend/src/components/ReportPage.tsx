@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { apiGet, fetchSession, login, logout, SessionUser } from '../api';
+import { fetchReport, fetchSession, login, logout, Report, SessionUser } from '../api';
+import ReportView from './ReportView';
 
 const ReportPage: React.FC = () => {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [report, setReport] = useState<Report | null>(null);
+  const [periodFrom, setPeriodFrom] = useState('');
+  const [periodTo, setPeriodTo] = useState('');
   const checked = useRef(false);
 
   const loadSession = useCallback(async () => {
@@ -37,15 +41,19 @@ const ReportPage: React.FC = () => {
     try {
       setLoading(true);
       setError(null);
-      const response = await apiGet('/reports');
-      if (response.status === 401) {
+      setReport(null);
+      const result = await fetchReport(periodFrom || undefined, periodTo || undefined);
+      if (result.kind === 'unauthenticated') {
         setUser(null);
         setError('Session expired, please log in again');
         return;
       }
-      if (!response.ok) {
-        throw new Error(`Report request failed: ${response.status}`);
+      if (result.kind === 'error') {
+        const processed = result.processed?.to ? ` Data is processed up to ${result.processed.to}.` : '';
+        setError(`${result.message}.${processed}`);
+        return;
       }
+      setReport(result.report);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'An error occurred');
     } finally {
@@ -56,6 +64,7 @@ const ReportPage: React.FC = () => {
   const handleLogout = async () => {
     await logout();
     setUser(null);
+    setReport(null);
   };
 
   if (!initialized) {
@@ -88,6 +97,17 @@ const ReportPage: React.FC = () => {
         <h1 className="text-2xl font-bold mb-2">Usage Reports</h1>
         <p className="mb-6 text-gray-600">Signed in as {user.username}</p>
 
+        <div className="flex gap-3 mb-4 text-sm">
+          <label className="flex flex-col">
+            From
+            <input type="date" value={periodFrom} onChange={(e) => setPeriodFrom(e.target.value)} className="border rounded p-1" />
+          </label>
+          <label className="flex flex-col">
+            To
+            <input type="date" value={periodTo} onChange={(e) => setPeriodTo(e.target.value)} className="border rounded p-1" />
+          </label>
+        </div>
+
         <div className="flex gap-3">
           <button
             onClick={downloadReport}
@@ -111,6 +131,8 @@ const ReportPage: React.FC = () => {
             {error}
           </div>
         )}
+
+        {report && <ReportView report={report} />}
       </div>
     </div>
   );
