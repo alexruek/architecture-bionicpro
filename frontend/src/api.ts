@@ -86,13 +86,26 @@ export interface Report {
   prostheses: ProsthesisReport[];
 }
 
+// Ответ reports-api: подписанная ссылка на готовый отчет в CDN и сведения о периоде.
+export interface ReportLink {
+  url: string;
+  expires_at: string;
+  period: ReportPeriod;
+  requested_period: ReportPeriod;
+  processed_period: ReportPeriod;
+  complete: boolean;
+  data_version: string;
+  cached: boolean;
+}
+
 export type ReportResult =
-  | { kind: 'ok'; report: Report }
+  | { kind: 'ok'; report: Report; link: ReportLink }
   | { kind: 'unauthenticated' }
   | { kind: 'error'; status: number; message: string; processed?: ReportPeriod };
 
-// Отчет строится сервисом reports-api из готовой витрины. Пользователь
-// определяется по сессии на сервере, поэтому логин в запрос не передается.
+// Отчет готовит reports-api: пользователь определяется по сессии на сервере, поэтому
+// логин в запрос не передается. В ответе - ссылка на отчет в CDN, сам отчет загружается
+// по ней. Ссылка подписана и действует ограниченное время, cookie на CDN не отправляются.
 export async function fetchReport(from?: string, to?: string): Promise<ReportResult> {
   const params = new URLSearchParams();
   if (from) {
@@ -115,5 +128,10 @@ export async function fetchReport(from?: string, to?: string): Promise<ReportRes
       processed: body.processed_period,
     };
   }
-  return { kind: 'ok', report: body as Report };
+  const link = body as ReportLink;
+  const file = await fetch(link.url, { credentials: 'omit' });
+  if (!file.ok) {
+    return { kind: 'error', status: file.status, message: `Report download failed: ${file.status}` };
+  }
+  return { kind: 'ok', report: (await file.json()) as Report, link };
 }
