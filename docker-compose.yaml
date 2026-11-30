@@ -196,11 +196,24 @@ services:
       REPORT_DEFAULT_PERIOD_DAYS: "30"
       REPORT_MAX_PERIOD_DAYS: "366"
       SLOW_RESPONSE_MS: "100"
+      MART_STATE_TTL_SECONDS: "60"
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: reports_api
+      S3_SECRET_KEY: reports_api_s3_password
+      S3_BUCKET: bionicpro-reports
+      CDN_PUBLIC_URL: http://localhost:8090/reports
+      # Общий с CDN секрет подписи ссылок (secure_link в nginx/nginx.conf).
+      CDN_LINK_SECRET: bionicpro-cdn-link-secret
+      CDN_LINK_TTL_SECONDS: "300"
     ports:
       - "8001:8000"
     depends_on:
-      - clickhouse
-      - keycloak
+      clickhouse:
+        condition: service_started
+      keycloak:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
   # Задание 3. Объектное хранилище готовых отчетов и CDN.
   minio:
     image: minio/minio:RELEASE.2025-04-22T22-12-26Z

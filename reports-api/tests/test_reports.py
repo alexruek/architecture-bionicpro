@@ -1,3 +1,4 @@
+import json
 import time
 from datetime import date
 
@@ -5,7 +6,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from app.repository import ProcessedPeriod
-from conftest import bearer
+from conftest import bearer, object_key
 
 
 # --- Аутентификация ---
@@ -50,10 +51,10 @@ def test_user_without_prosthesis_role_is_forbidden(client, make_token, repo):
     assert repo.requests == []
 
 
-def test_report_is_built_for_token_owner(client, make_token, repo):
+def test_report_is_built_for_token_owner(client, make_token, repo, storage):
     resp = client.get("/reports", headers=bearer(make_token("prothetic1")))
     assert resp.status_code == 200
-    body = resp.json()
+    body = json.loads(storage.objects[object_key(resp)])
     assert body["username"] == "prothetic1"
     assert [p["serial_number"] for p in body["prostheses"]] == ["BP-0001"]
     assert {u for u, _, _ in repo.requests} == {"prothetic1"}
@@ -66,10 +67,8 @@ def test_other_user_report_is_forbidden(client, make_token, repo):
     assert repo.requests == []
 
 
-def test_explicit_own_username_is_allowed(client, make_token):
-    resp = client.get("/reports?username=prothetic2", headers=bearer(make_token("prothetic2")))
-    assert resp.status_code == 200
-    assert resp.json()["customer_name"] == "Prothetic Two"
+def test_explicit_own_username_is_allowed(fetch_report):
+    assert fetch_report("username=prothetic2", username="prothetic2")["customer_name"] == "Prothetic Two"
 
 
 def test_administrator_role_does_not_grant_access_to_others(client, make_token):
@@ -88,16 +87,16 @@ def test_default_period_ends_at_last_processed_day(client, make_token, repo):
     assert repo.requests == [("prothetic1", date(2026, 11, 20), date(2026, 11, 29))]
 
 
-def test_future_days_are_cut_to_processed_period(client, make_token, repo):
-    body = client.get("/reports?from=2026-11-25&to=2026-12-05", headers=bearer(make_token())).json()
+def test_future_days_are_cut_to_processed_period(fetch_report, repo):
+    body = fetch_report("from=2026-11-25&to=2026-12-05")
     assert body["period"] == {"from": "2026-11-25", "to": "2026-11-29"}
     assert body["complete"] is False
     assert repo.requests[-1][2] == date(2026, 11, 29)
     assert [d["date"] for d in body["prostheses"][0]["days"]][-1] == "2026-11-29"
 
 
-def test_period_inside_processed_range_is_complete(client, make_token):
-    body = client.get("/reports?from=2026-11-21&to=2026-11-22", headers=bearer(make_token())).json()
+def test_period_inside_processed_range_is_complete(fetch_report):
+    body = fetch_report("from=2026-11-21&to=2026-11-22")
     assert body["complete"] is True
     assert len(body["prostheses"][0]["days"]) == 2
 
@@ -132,7 +131,7 @@ def test_storage_unavailable_returns_503(client, make_token, repo):
 
 # --- Содержимое отчета ---
 
-def test_summary_is_aggregated_from_daily_rows(client, make_token, repo):
+def test_summary_is_aggregated_from_daily_rows(fetch_report, repo):
     from conftest import daily_row
 
     repo.rows["prothetic1"] = [
@@ -140,7 +139,7 @@ def test_summary_is_aggregated_from_daily_rows(client, make_token, repo):
         daily_row("BP-0001", date(2026, 11, 29), events=300, avg=90.0, slow=30, max_response_ms=200),
         daily_row("BP-0002", date(2026, 11, 29), events=10, prosthesis_model="BionicHand S1"),
     ]
-    body = client.get("/reports?from=2026-11-28&to=2026-11-29", headers=bearer(make_token())).json()
+    body = fetch_report("from=2026-11-28&to=2026-11-29")
     first, second = body["prostheses"]
     assert first["summary"]["events_count"] == 400
     assert first["summary"]["avg_response_ms"] == 85.0
@@ -154,8 +153,8 @@ def test_summary_is_aggregated_from_daily_rows(client, make_token, repo):
     assert body["prostheses"][0]["days"][0]["avg_myo_amplitude_uv"] == 125.0
 
 
-def test_user_without_data_gets_empty_report(client, make_token):
-    body = client.get("/reports", headers=bearer(make_token("prothetic3"))).json()
+def test_user_without_data_gets_empty_report(fetch_report):
+    body = fetch_report(username="prothetic3")
     assert body["prostheses"] == []
     assert body["customer_name"] is None
 

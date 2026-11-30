@@ -4,14 +4,21 @@
 запрос отчета читает строки одного пользователя по префиксу первичного ключа.
 """
 
+import hashlib
 import threading
+import time
 from dataclasses import dataclass
 from datetime import date
 from urllib.parse import urlparse
 
 import clickhouse_connect
 
-PROCESSED_PERIOD = "SELECT minOrNull(report_date), maxOrNull(report_date) FROM mart_loaded_days FINAL"
+# Состояние витрины по маленькой таблице отметок суток: обработанный период и время последней сборки.
+# Повторная сборка любых суток меняет max(loaded_at), загрузка новых суток - еще и последний день.
+MART_STATE = """
+SELECT minOrNull(report_date), maxOrNull(report_date), max(loaded_at), count()
+FROM mart_loaded_days FINAL
+"""
 
 USER_DAILY_ROWS = """
 SELECT
@@ -39,6 +46,23 @@ class StorageUnavailable(Exception):
 class ProcessedPeriod:
     first_day: date | None
     last_day: date | None
+
+
+@dataclass(frozen=True)
+class MartState:
+    """Обработанный период и версия данных витрины.
+
+    Версия меняется при каждой сборке или пересборке суток DAG. Она входит
+    в ключ отчета в S3, поэтому после обновления витрины отчеты строятся заново.
+    """
+
+    processed: ProcessedPeriod
+    version: str
+
+
+def mart_version(first_day, last_day, last_loaded_at, days_count) -> str:
+    raw = f"{first_day}|{last_day}|{last_loaded_at}|{days_count}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 class ClickHouseReports:
@@ -75,10 +99,35 @@ class ClickHouseReports:
         except Exception as exc:
             raise StorageUnavailable(str(exc)) from exc
 
-    def processed_period(self) -> ProcessedPeriod:
-        first_day, last_day = self._query(PROCESSED_PERIOD)[0]
-        return ProcessedPeriod(first_day, last_day)
+    def mart_state(self) -> MartState:
+        first_day, last_day, last_loaded_at, days_count = self._query(MART_STATE)[0]
+        return MartState(ProcessedPeriod(first_day, last_day),
+                         mart_version(first_day, last_day, last_loaded_at, days_count))
 
     def daily_rows(self, username: str, date_from: date, date_to: date) -> list[dict]:
         rows = self._query(USER_DAILY_ROWS, {"username": username, "date_from": date_from, "date_to": date_to})
         return [dict(zip(DAILY_COLUMNS, row)) for row in rows]
+
+
+class CachedMartState:
+    """Хранит состояние витрины в памяти процесса не дольше ttl секунд.
+
+    Витрина меняется раз в сутки, поэтому повторные запросы отчетов
+    в пределах ttl не обращаются к ClickHouse совсем.
+    """
+
+    def __init__(self, repository, ttl_seconds: int, clock=time.monotonic):
+        self._repository = repository
+        self._ttl = ttl_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._state: MartState | None = None
+        self._loaded_at = 0.0
+
+    def get(self) -> MartState:
+        with self._lock:
+            now = self._clock()
+            if self._state is None or now - self._loaded_at >= self._ttl:
+                self._state = self._repository.mart_state()
+                self._loaded_at = now
+            return self._state

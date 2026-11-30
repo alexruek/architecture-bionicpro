@@ -41,6 +41,14 @@ class Settings:
     default_period_days: int
     max_period_days: int
     slow_response_ms: int
+    mart_state_ttl_seconds: int
+    s3_endpoint_url: str
+    s3_access_key: str
+    s3_secret_key: str
+    s3_bucket: str
+    cdn_public_url: str
+    cdn_link_secret: str
+    cdn_link_ttl_seconds: int
 
     @property
     def issuer(self) -> str:
@@ -66,7 +74,19 @@ def load_settings() -> Settings:
         default_period_days=_int("REPORT_DEFAULT_PERIOD_DAYS"),
         max_period_days=_int("REPORT_MAX_PERIOD_DAYS"),
         slow_response_ms=_int("SLOW_RESPONSE_MS"),
+        mart_state_ttl_seconds=_int("MART_STATE_TTL_SECONDS"),
+        s3_endpoint_url=_required("S3_ENDPOINT_URL").rstrip("/"),
+        s3_access_key=_required("S3_ACCESS_KEY"),
+        s3_secret_key=_required("S3_SECRET_KEY"),
+        s3_bucket=_required("S3_BUCKET"),
+        cdn_public_url=_required("CDN_PUBLIC_URL").rstrip("/"),
+        cdn_link_secret=_required("CDN_LINK_SECRET"),
+        cdn_link_ttl_seconds=_int("CDN_LINK_TTL_SECONDS"),
     )
     if not 0 < settings.default_period_days <= settings.max_period_days:
         raise ConfigError("REPORT_DEFAULT_PERIOD_DAYS must be between 1 and REPORT_MAX_PERIOD_DAYS")
+    if settings.mart_state_ttl_seconds < 0:
+        raise ConfigError("MART_STATE_TTL_SECONDS must not be negative")
+    if settings.cdn_link_ttl_seconds <= 0:
+        raise ConfigError("CDN_LINK_TTL_SECONDS must be positive")
     return settings
