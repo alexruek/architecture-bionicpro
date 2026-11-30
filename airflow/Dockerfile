@@ -1,0 +1,9 @@
+FROM apache/airflow:2.10.5-python3.12
+
+# Версии зависимостей Airflow фиксирует официальный файл ограничений,
+# клиент ClickHouse в него не входит и закреплен в requirements.txt.
+COPY requirements.txt /requirements.txt
+RUN pip install --no-cache-dir -r /requirements.txt \
+    --constraint https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.12.txt
+
+COPY dags /opt/airflow/dags
