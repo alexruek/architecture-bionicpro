@@ -170,7 +170,6 @@ services:
       _AIRFLOW_WWW_USER_CREATE: "true"
       _AIRFLOW_WWW_USER_USERNAME: admin
       _AIRFLOW_WWW_USER_PASSWORD: admin
-      AIRFLOW_CONN_CRM_DB: postgresql://etl_reader:etl_reader_password@crm-db:5432/crm
       AIRFLOW_CONN_TELEMETRY_DB: postgresql://etl_reader:etl_reader_password@telemetry-db:5432/telemetry
       AIRFLOW_CONN_CLICKHOUSE_REPORTS: clickhouse://airflow_etl:airflow_etl_password@clickhouse:8123/reports
       REPORTS_ETL_SCHEDULE: "@daily"
@@ -183,8 +182,6 @@ services:
       - "8081:8080"
     depends_on:
       airflow-db:
-        condition: service_healthy
-      crm-db:
         condition: service_healthy
       telemetry-db:
         condition: service_healthy

@@ -5,31 +5,28 @@ ClickHouse (clickhouse-connect) передаются параметрами. К�
 повторный запуск за те же сутки дает тот же результат.
 """
 
+import logging
 from datetime import date, datetime, timedelta, timezone
 
 from . import sql
+
+log = logging.getLogger(__name__)
 
 
 class DataCheckError(RuntimeError):
     """Загруженные данные не совпадают с источником."""
 
 
-def load_crm_snapshot(crm_conn, ch, loaded_at: datetime) -> dict:
-    """Полностью перезаписывает срез клиентов и протезов из CRM."""
-    with crm_conn.cursor() as cur:
-        cur.execute(sql.CRM_CUSTOMERS)
-        customers = [list(row) + [loaded_at] for row in cur.fetchall()]
-        cur.execute(sql.CRM_PROSTHESES)
-        prostheses = [list(row) + [loaded_at] for row in cur.fetchall()]
-    # Витрину читает только reports-api, а сборка витрины идет после этого шага,
-    # поэтому короткий промежуток между TRUNCATE и INSERT ни на кого не влияет.
-    ch.command(f"TRUNCATE TABLE {sql.DATABASE}.crm_customers")
-    ch.command(f"TRUNCATE TABLE {sql.DATABASE}.crm_prostheses")
-    if customers:
-        ch.insert(f"{sql.DATABASE}.crm_customers", customers, column_names=sql.CUSTOMER_COLUMNS)
-    if prostheses:
-        ch.insert(f"{sql.DATABASE}.crm_prostheses", prostheses, column_names=sql.PROSTHESIS_COLUMNS)
-    return {"customers": len(customers), "prostheses": len(prostheses)}
+def check_crm_replica(ch) -> dict:
+    """Проверяет, что реплика CRM в ClickHouse заполнена через CDC.
+
+    Пока начальный снимок CRM не дошел до ClickHouse (стенд только запущен, коннектор
+    Debezium еще не зарегистрирован), задача падает и повторяется, а не собирает пустую витрину.
+    """
+    customers, prostheses, last_change = ch.query(sql.CRM_REPLICA_STATE).result_rows[0]
+    if not customers or not prostheses:
+        raise DataCheckError(f"CRM replica is empty: {customers} customers, {prostheses} prostheses")
+    return {"customers": customers, "prostheses": prostheses, "last_change": str(last_change)}
 
 
 def day_bounds(day: date) -> tuple[datetime, datetime]:
@@ -63,14 +60,21 @@ def load_telemetry_day(telemetry_conn, ch, day: date, batch_size: int) -> int:
     return total
 
 
-def build_mart_day(ch, day: date, slow_ms: int, built_at: datetime) -> int:
-    """Собирает витрину за сутки и отмечает сутки как обработанные."""
-    ch.command(sql.BUILD_MART, parameters={"day": day, "slow_ms": slow_ms, "built_at": built_at})
+def build_mart_day(ch, day: date, slow_ms: int, built_at: datetime) -> dict:
+    """Собирает витрину за сутки и отмечает сутки как обработанные.
+
+    Вставка суточных агрегатов телеметрии запускает MaterializedView, который присоединяет
+    данные CRM и пишет строки витрины в той же операции INSERT.
+    """
+    ch.command(sql.BUILD_TELEMETRY_DAILY, parameters={"day": day, "slow_ms": slow_ms, "built_at": built_at})
     rows = ch.query(sql.COUNT_MART_DAY, parameters={"day": day}).result_rows[0][0]
+    unmatched = list(ch.query(sql.UNMATCHED_SERIALS, parameters={"day": day}).result_rows[0][0])
+    if unmatched:
+        log.warning("telemetry of prostheses missing in CRM replica for %s: %s", day, ", ".join(unmatched))
     # Отметка ставится последней: reports-api отдает отчет только за отмеченные сутки.
     ch.insert(
         f"{sql.DATABASE}.mart_loaded_days",
         [[day, rows, built_at]],
         column_names=sql.LOADED_DAY_COLUMNS,
     )
-    return rows
+    return {"rows": rows, "unmatched_serials": unmatched}

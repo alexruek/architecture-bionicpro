@@ -1,9 +1,11 @@
 """DAG reports_mart: витрина отчетов о работе протезов.
 
-Раз в сутки забирает срез клиентов и протезов из CRM и события телеметрии
-за прошедшие сутки, загружает их в ClickHouse и собирает витрину
-reports.user_prosthesis_daily. Сутки считаются обработанными после записи
-в reports.mart_loaded_days, reports-api отдает отчеты только за такие сутки.
+Раз в сутки загружает в ClickHouse события телеметрии за прошедшие сутки,
+агрегирует их по протезам и тем самым запускает MaterializedView витрины
+reports.user_report_daily, который присоединяет данные CRM. CRM DAG не читает:
+ее изменения приходят в ClickHouse через CDC (Debezium, Kafka, KafkaEngine).
+Сутки считаются обработанными после записи в reports.mart_loaded_days,
+reports-api отдает отчеты только за такие сутки.
 
 Параметры приходят из переменных окружения контейнера Airflow, подключения -
 из переменных AIRFLOW_CONN_*.
@@ -22,9 +24,9 @@ from airflow.providers.postgres.hooks.postgres import PostgresHook
 from reports_etl import steps
 
 DAG_ID = "reports_mart"
-CRM_CONN_ID = "crm_db"
 TELEMETRY_CONN_ID = "telemetry_db"
 CLICKHOUSE_CONN_ID = "clickhouse_reports"
+CRM_REPLICA_RETRIES = 20
 
 
 def _env(name: str) -> str:
@@ -55,7 +57,7 @@ def utc_now() -> datetime:
 
 with DAG(
     dag_id=DAG_ID,
-    description="CRM и телеметрия в витрину отчетов ClickHouse",
+    description="Телеметрия и реплика CRM в витрину отчетов ClickHouse",
     schedule=_env("REPORTS_ETL_SCHEDULE"),
     start_date=pendulum.parse(_env("REPORTS_ETL_START_DATE"), tz="UTC"),
     catchup=True,
@@ -71,13 +73,11 @@ with DAG(
     tags=["reports", "clickhouse"],
 ) as dag:
 
-    @task
-    def load_crm_snapshot() -> dict:
-        crm = PostgresHook(postgres_conn_id=CRM_CONN_ID).get_conn()
-        try:
-            return steps.load_crm_snapshot(crm, clickhouse_client(), utc_now())
-        finally:
-            crm.close()
+    # После запуска стенда начальный снимок CRM доходит до ClickHouse не сразу:
+    # проверка повторяется дольше остальных задач, чтобы первый запуск DAG не падал.
+    @task(retries=CRM_REPLICA_RETRIES, retry_delay=timedelta(seconds=30))
+    def check_crm_replica() -> dict:
+        return steps.check_crm_replica(clickhouse_client())
 
     @task
     def load_telemetry(data_interval_start=None) -> int:
@@ -91,11 +91,11 @@ with DAG(
             telemetry.close()
 
     @task
-    def build_mart(data_interval_start=None) -> int:
+    def build_mart(data_interval_start=None) -> dict:
         return steps.build_mart_day(
             clickhouse_client(), processed_day(data_interval_start),
             slow_ms=int(_env("REPORTS_SLOW_RESPONSE_MS")),
             built_at=utc_now(),
         )
 
-    [load_crm_snapshot(), load_telemetry()] >> build_mart()
+    [check_crm_replica(), load_telemetry()] >> build_mart()

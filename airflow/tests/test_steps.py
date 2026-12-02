@@ -14,27 +14,27 @@ def event(i: int, serial: str = "BP-0001"):
     return (i, serial, ts, "grip", 80, 120.5, 90, "")
 
 
-def test_crm_snapshot_replaces_tables():
-    crm = FakeConnection({
-        sql.CRM_CUSTOMERS: [(1, "prothetic1", "Prothetic One", "RU")],
-        sql.CRM_PROSTHESES: [("BP-0001", 1, "BionicHand X2", "right", date(2025, 3, 14))],
-    })
+def test_crm_replica_check_passes_when_cdc_delivered_data():
     ch = FakeClickHouse()
-    ch.tables["reports.crm_customers"] = [["stale"]]
 
-    result = steps.load_crm_snapshot(crm, ch, NOW)
-
-    assert result == {"customers": 1, "prostheses": 1}
-    assert ch.tables["reports.crm_customers"] == [[1, "prothetic1", "Prothetic One", "RU", NOW]]
-    assert ch.tables["reports.crm_prostheses"][0][-1] == NOW
-    commands = [c[1] for c in ch.calls if c[0] == "command"]
-    assert commands == ["TRUNCATE TABLE reports.crm_customers", "TRUNCATE TABLE reports.crm_prostheses"]
+    assert steps.check_crm_replica(ch) == {"customers": 5, "prostheses": 6, "last_change": "2026-11-29 10:00:00.000"}
 
 
-def test_crm_snapshot_does_not_copy_contacts():
-    # В OLAP попадают только поля, нужные отчету: без email и телефона.
-    assert "email" not in sql.CRM_CUSTOMERS and "phone" not in sql.CRM_CUSTOMERS
-    assert "email" not in sql.CUSTOMER_COLUMNS and "phone" not in sql.CUSTOMER_COLUMNS
+@pytest.mark.parametrize("replica", [(0, 0, None), (5, 0, None)])
+def test_empty_crm_replica_fails_task(replica):
+    # Пока начальный снимок CRM не дошел через CDC, витрина не собирается и сутки не отмечаются.
+    ch = FakeClickHouse()
+    ch.replica = replica
+
+    with pytest.raises(steps.DataCheckError):
+        steps.check_crm_replica(ch)
+
+
+def test_dag_does_not_read_crm_database():
+    # Массовых выгрузок из CRM нет: в SQL ETL нет таблиц CRM-источника, только реплика в ClickHouse.
+    queries = [v for k, v in vars(sql).items() if k.isupper() and isinstance(v, str)]
+    assert not any("FROM customers" in q or "FROM prostheses" in q for q in queries)
+    assert "CRM_CUSTOMERS" not in vars(sql) and "CRM_PROSTHESES" not in vars(sql)
 
 
 def test_telemetry_day_is_loaded_in_batches_for_utc_day():
@@ -81,18 +81,33 @@ def test_mart_day_marked_as_loaded_after_build():
     ch = FakeClickHouse()
     ch.mart_rows = 5
 
-    rows = steps.build_mart_day(ch, DAY, slow_ms=100, built_at=NOW)
+    result = steps.build_mart_day(ch, DAY, slow_ms=100, built_at=NOW)
 
-    assert rows == 5
+    assert result == {"rows": 5, "unmatched_serials": []}
     kinds = [c[0] for c in ch.calls]
-    assert kinds == ["command", "query", "insert"], "day is marked only after the mart is built"
+    assert kinds == ["command", "query", "query", "insert"], "day is marked only after the mart is built"
+    assert ch.calls[0][1] == sql.BUILD_TELEMETRY_DAILY
     assert ch.calls[0][2] == {"day": DAY, "slow_ms": 100, "built_at": NOW}
     assert ch.tables["reports.mart_loaded_days"] == [[DAY, 5, NOW]]
 
 
-def test_mart_query_joins_crm_and_filters_day():
-    q = sql.BUILD_MART
-    assert "INSERT INTO reports.user_prosthesis_daily" in q
-    assert "JOIN reports.crm_prostheses" in q and "JOIN reports.crm_customers" in q
-    assert "WHERE t.event_date = {day:Date}" in q
+def test_prostheses_missing_in_crm_are_reported(caplog):
+    ch = FakeClickHouse()
+    ch.mart_rows = 4
+    ch.unmatched = ["BP-9999"]
+
+    result = steps.build_mart_day(ch, DAY, slow_ms=100, built_at=NOW)
+
+    assert result == {"rows": 4, "unmatched_serials": ["BP-9999"]}
+    assert "BP-9999" in caplog.text
+
+
+def test_telemetry_daily_query_aggregates_one_day_per_prosthesis():
+    # Витрину пишет MaterializedView: DAG вставляет только агрегаты телеметрии и CRM не присоединяет.
+    q = sql.BUILD_TELEMETRY_DAILY
+    assert "INSERT INTO reports.telemetry_daily" in q
+    assert "JOIN" not in q and "crm_" not in q
+    assert "WHERE event_date = {day:Date}" in q
+    assert "GROUP BY prosthesis_serial, event_date" in q
     assert "{slow_ms:UInt16}" in q
+    assert "FROM reports.user_report_daily FINAL" in sql.COUNT_MART_DAY

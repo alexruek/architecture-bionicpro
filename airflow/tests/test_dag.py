@@ -36,11 +36,11 @@ def test_schedule_and_catchup(dag):
 
 def test_tasks_order(dag):
     build = dag.get_task("build_mart")
-    assert build.upstream_task_ids == {"load_crm_snapshot", "load_telemetry"}
-    assert dag.get_task("load_crm_snapshot").downstream_task_ids == {"build_mart"}
+    assert build.upstream_task_ids == {"check_crm_replica", "load_telemetry"}
+    assert dag.get_task("check_crm_replica").downstream_task_ids == {"build_mart"}
 
 
 def test_days_processed_in_order(dag):
     for t in dag.tasks:
         assert t.depends_on_past is True
-        assert t.retries == 2
+        assert t.retries == (20 if t.task_id == "check_crm_replica" else 2)

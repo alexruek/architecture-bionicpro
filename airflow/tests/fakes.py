@@ -49,11 +49,11 @@ class FakeClickHouse:
         self.tables: dict[str, list] = {}
         self.stage_count_override = None
         self.mart_rows = 0
+        self.replica = (5, 6, "2026-11-29 10:00:00.000")
+        self.unmatched: list[str] = []
 
     def command(self, query, parameters=None):
         self.calls.append(("command", query, parameters))
-        if query.startswith("TRUNCATE TABLE "):
-            self.tables[query.removeprefix("TRUNCATE TABLE ")] = []
         if query == sql.DROP_STAGE_DAY:
             self.tables["reports.telemetry_events_stage"] = [
                 r for r in self.tables.get("reports.telemetry_events_stage", []) if r[-1] != parameters["day"]
@@ -72,4 +72,8 @@ class FakeClickHouse:
             return SimpleNamespace(result_rows=[(count,)])
         if query == sql.COUNT_MART_DAY:
             return SimpleNamespace(result_rows=[(self.mart_rows,)])
+        if query == sql.CRM_REPLICA_STATE:
+            return SimpleNamespace(result_rows=[self.replica])
+        if query == sql.UNMATCHED_SERIALS:
+            return SimpleNamespace(result_rows=[(self.unmatched,)])
         raise AssertionError(f"unexpected query {query}")
