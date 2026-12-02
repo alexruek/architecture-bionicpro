@@ -1,6 +1,7 @@
 <?xml version="1.0"?>
 <!-- Учетные записи ClickHouse с минимальными правами.
-     airflow_etl загружает данные в базу reports, reports_api только читает витрину. -->
+     airflow_etl загружает телеметрию в базу reports, reports_api только читает витрину.
+     Реплику CRM пишут MaterializedView из таблиц Kafka, отдельная учетная запись для нее не нужна. -->
 <clickhouse>
     <users>
         <airflow_etl>
@@ -11,7 +12,7 @@
             <profile>default</profile>
             <quota>default</quota>
             <grants>
-                <query>GRANT SELECT, INSERT, TRUNCATE, ALTER DELETE ON reports.*</query>
+                <query>GRANT SELECT, INSERT, ALTER DELETE ON reports.*</query>
             </grants>
         </airflow_etl>
         <reports_api>
@@ -22,7 +23,7 @@
             <profile>default</profile>
             <quota>default</quota>
             <grants>
-                <query>GRANT SELECT ON reports.user_prosthesis_daily</query>
+                <query>GRANT SELECT ON reports.user_report_daily</query>
                 <query>GRANT SELECT ON reports.mart_loaded_days</query>
             </grants>
         </reports_api>

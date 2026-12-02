@@ -1,31 +1,8 @@
--- OLAP-хранилище отчетов. Таблицы заполняет DAG reports_mart в Airflow,
+-- OLAP-хранилище отчетов. Телеметрию загружает DAG reports_mart в Airflow,
+-- данные CRM приходят из Kafka (02_crm_cdc.sql), витрину заполняет MaterializedView (03_report_mart.sql).
 -- reports-api читает только витрину и список обработанных дней.
 
 CREATE DATABASE IF NOT EXISTS reports;
-
--- Срез CRM: только поля, нужные отчету. Email и телефон в OLAP не копируются.
-CREATE TABLE IF NOT EXISTS reports.crm_customers
-(
-    customer_id UInt32,
-    username    String,
-    full_name   String,
-    country     LowCardinality(String),
-    loaded_at   DateTime
-)
-ENGINE = MergeTree
-ORDER BY customer_id;
-
-CREATE TABLE IF NOT EXISTS reports.crm_prostheses
-(
-    serial_number String,
-    customer_id   UInt32,
-    model         LowCardinality(String),
-    limb_side     LowCardinality(String),
-    installed_at  Date,
-    loaded_at     DateTime
-)
-ENGINE = MergeTree
-ORDER BY serial_number;
 
 -- Сырые события телеметрии за обрабатываемые сутки. Партиция - сутки,
 -- повторная загрузка дня заменяет партицию целиком. Старые сутки удаляет TTL.
@@ -46,16 +23,12 @@ PARTITION BY event_date
 ORDER BY (prosthesis_serial, event_time)
 TTL event_date + INTERVAL 90 DAY DELETE;
 
--- Витрина отчетов: агрегаты телеметрии по протезу за сутки вместе с данными клиента из CRM.
--- Ключ сортировки начинается с username: отчет пользователя читается по префиксу первичного ключа.
+-- Агрегаты телеметрии по протезу за сутки. DAG записывает сутки одним INSERT ... SELECT с GROUP BY,
+-- поэтому каждая строка содержит полные сутки протеза. Вставка запускает MaterializedView витрины.
 -- Повторная сборка дня записывает строки с новым built_at, дубликаты схлопывает ReplacingMergeTree.
-CREATE TABLE IF NOT EXISTS reports.user_prosthesis_daily
+CREATE TABLE IF NOT EXISTS reports.telemetry_daily
 (
-    username             String,
-    customer_id          UInt32,
-    customer_name        String,
     prosthesis_serial    String,
-    prosthesis_model     LowCardinality(String),
     report_date          Date,
     events_count         UInt32,
     movement_counts      Map(LowCardinality(String), UInt32),
@@ -71,7 +44,7 @@ CREATE TABLE IF NOT EXISTS reports.user_prosthesis_daily
 )
 ENGINE = ReplacingMergeTree(built_at)
 PARTITION BY toYYYYMM(report_date)
-ORDER BY (username, report_date, prosthesis_serial);
+ORDER BY (prosthesis_serial, report_date);
 
 -- Сутки, для которых витрина собрана. По ним reports-api определяет, за какой период отчет уже готов.
 CREATE TABLE IF NOT EXISTS reports.mart_loaded_days
