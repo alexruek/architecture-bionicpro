@@ -9,7 +9,7 @@ import pytest
 
 from conftest import ROOT
 
-SCHEMA = ROOT / "clickhouse" / "init" / "01_reports_schema.sql"
+INIT = ROOT / "clickhouse" / "init"
 USERS = ROOT / "clickhouse" / "users.d" / "reports-users.xml"
 
 
@@ -84,11 +84,8 @@ def test_images(services, defaults):
     assert f"constraints-{version}/constraints-{python}.txt" in dockerfile
 
 
-@pytest.mark.parametrize("section, service, conn", [
-    ("crm_db", "crm-db", "AIRFLOW_CONN_CRM_DB"),
-    ("telemetry_db", "telemetry-db", "AIRFLOW_CONN_TELEMETRY_DB"),
-])
-def test_airflow_reads_sources_with_readonly_role(services, defaults, section, service, conn):
+def test_airflow_reads_telemetry_with_readonly_role(services, defaults):
+    section, service, conn = "telemetry_db", "telemetry-db", "AIRFLOW_CONN_TELEMETRY_DB"
     cfg = defaults[section]
     url = urlparse(services["airflow"]["environment"][conn])
     assert (url.hostname, url.port, url.path.lstrip("/")) == (service, 5432, cfg["database"])
@@ -139,16 +136,18 @@ def test_api_user_reads_only_mart(defaults, ch_users):
 
 def test_clickhouse_schema(defaults):
     ch = defaults["clickhouse"]
-    sql = SCHEMA.read_text(encoding="utf-8")
+    sql = "\n".join(p.read_text(encoding="utf-8") for p in sorted(INIT.glob("*.sql")))
     db = ch["database"]
-    for table in (ch["mart_table"], ch["loaded_days_table"], "crm_customers", "crm_prostheses", "telemetry_events_stage"):
-        assert f"CREATE TABLE IF NOT EXISTS {db}.{table}" in sql, table
-    mart = sql.split(f"{db}.{ch['mart_table']}")[1].split(";")[0]
+    tables = (ch["mart_table"], ch["loaded_days_table"], ch["telemetry_daily_table"], ch["errors_table"],
+              "crm_customers", "crm_prostheses", "telemetry_events_stage")
+    for table in tables:
+        assert sql.count(f"CREATE TABLE IF NOT EXISTS {db}.{table}\n") == 1, table
+    mart = sql.split(f"{db}.{ch['mart_table']}\n")[1].split(";")[0]
     # Быстрый доступ к отчету пользователя: username - первый столбец ключа сортировки.
     assert "ORDER BY (username, report_date, prosthesis_serial)" in mart
     assert f"TTL event_date + INTERVAL {ch['stage_ttl_days']} DAY" in sql
     # Контакты клиента в OLAP не копируются.
-    crm = sql.split(f"{db}.crm_customers")[1].split(";")[0]
+    crm = sql.split(f"{db}.crm_customers\n")[1].split(";")[0]
     assert "email" not in crm and "phone" not in crm
 
 

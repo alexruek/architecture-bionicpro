@@ -12,6 +12,7 @@ DIAGRAMS = {
     "bionicpro-c4-security.drawio": ("bionicpro-auth", "Keycloak", "Redis", "OpenLDAP", "Яндекс ID", "IdP других стран"),
     "bionicpro-c4-reports.drawio": ("reports-api", "ClickHouse", "Airflow", "БД CRM", "БД телеметрии", "bionicpro-auth"),
     "bionicpro-c4-reports-cdn.drawio": ("reports-api", "MinIO", "CDN", "Nginx", "ClickHouse", "bionicpro-auth"),
+    "bionicpro-c4-reports-cdc.drawio": ("Debezium", "Kafka", "БД CRM", "ClickHouse", "MaterializedView", "user_report_daily"),
 }
 STATUS_STROKES = ("strokeColor=#E8590C;strokeWidth=3;", "strokeColor=#F59F00;strokeWidth=3;")
 
@@ -86,10 +87,13 @@ def test_status_markers_follow_legend(objects):
 def test_edges_follow_legend(objects, diagram):
     ids = {o.get("id") for o in objects} | {c.get("id") for c in ET.parse(diagram).getroot().iter("mxCell")}
     edges = [o for o in objects if o.find("mxCell").get("edge") == "1"]
+    # Типы связей диаграммы - те, что показаны в ее легенде: синхронный вызов, редирект, асинхронная передача.
+    kinds = {o.get("c4Kind") for o in edges if o.get("legend") == "1"}
+    assert {"sync", "redirect"} <= kinds <= {"sync", "redirect", "async"}
     used = set()
     for obj in edges:
         kind = obj.get("c4Kind")
-        assert kind in ("sync", "redirect"), obj.get("id")
+        assert kind in kinds, obj.get("id")
         cell = obj.find("mxCell")
         assert cell.get("source") in ids and cell.get("target") in ids, obj.get("id")
         sample = _style(_legend(objects, c4Kind=kind))
@@ -97,7 +101,7 @@ def test_edges_follow_legend(objects, diagram):
         assert strip(_style(obj)) == strip(sample), obj.get("id")
         if obj.get("legend") != "1":
             used.add(kind)
-    assert used == {"sync", "redirect"}
+    assert used == kinds
 
 
 def test_required_containers_present(objects, diagram):
@@ -118,3 +122,17 @@ def test_cdn_diagram_marks_only_task3_changes():
     edges = {(o.find("mxCell").get("source"), o.find("mxCell").get("target"))
              for o in tree.getroot().iter("object") if o.find("mxCell").get("edge") == "1"}
     assert {("frontend", "cdn"), ("cdn", "minio"), ("reports", "minio"), ("reports", "clickhouse")} <= edges
+
+
+def test_cdc_diagram_marks_only_task4_changes():
+    tree = ET.parse(ROOT / "diagrams" / "bionicpro-c4-reports-cdc.drawio")
+    marked = {o.get("id"): o.get("c4Status") for o in tree.getroot().iter("object")
+              if o.get("c4Status") and o.get("legend") != "1"}
+    assert marked == {"kafka": "new", "debezium": "new", "crmdb": "changed", "clickhouse": "changed",
+                      "airflow": "changed", "reports": "changed"}
+    edges = {(o.find("mxCell").get("source"), o.find("mxCell").get("target")): o.get("c4Kind")
+             for o in tree.getroot().iter("object") if o.find("mxCell").get("edge") == "1"}
+    assert edges[("debezium", "crmdb")] == "sync"
+    assert edges[("debezium", "kafka")] == edges[("clickhouse", "kafka")] == "async"
+    # Airflow больше не читает БД CRM.
+    assert ("airflow", "crmdb") not in edges
