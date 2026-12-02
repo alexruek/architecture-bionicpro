@@ -156,7 +156,7 @@ pytest -q
 
 - `tests/` - переменные окружения reports-api и Airflow, образы, пароли и права пользователей ClickHouse и ролей источников совпадают между `docker-compose.yaml`, SQL-скриптами, `clickhouse/users.d/reports-users.xml` и `config/defaults.toml`; ключ сортировки витрины начинается с `username`; в OLAP не копируются контакты; у access_token есть audience reports-api; фронтенд не передает логин в запрос отчета; клиенты CRM есть в realm или LDAP; диаграмма отчетов соответствует легенде.
 - `reports-api/tests/` - 401 без токена, с чужой подписью, истекшим сроком, другим issuer, audience или клиентом; 403 без роли и при запросе чужого отчета, в том числе для администратора; период обрезается обработанными сутками, 409 для необработанного периода, 422 для неверного периода; итоги за период по суточным строкам витрины.
-- `airflow/tests/` - срез CRM без контактов, загрузка телеметрии за сутки UTC порциями и повторно без дублей, остановка при расхождении числа строк, отметка суток только после сборки витрины, расписание и порядок задач DAG.
+- `airflow/tests/` - загрузка телеметрии за сутки UTC порциями и повторно без дублей, остановка при расхождении числа строк, отметка суток только после сборки витрины, расписание и порядок задач DAG.
 
 ### 2. Запуск стенда
 
@@ -189,7 +189,7 @@ docker compose exec airflow airflow dags list-runs -d reports_mart -o table
 
 Ожидаемый результат: `No data found` для ошибок импорта. Запуски типа scheduled с даты начала из `config/defaults.toml` до вчерашних суток, все в состоянии `success`. Первый проход по всем суткам занимает несколько минут.
 
-Веб-интерфейс: http://localhost:8081 (admin / admin), DAG `reports_mart` активен, в Graph три задачи: `load_crm_snapshot` и `load_telemetry` перед `build_mart`. В логе `build_mart` строка `Returned value was: 5` для суток с телеметрией.
+Веб-интерфейс: http://localhost:8081 (admin / admin), DAG `reports_mart` активен, в Graph три задачи: `check_crm_replica` и `load_telemetry` перед `build_mart` (до задания 4 вместо `check_crm_replica` была `load_crm_snapshot`). В логе `build_mart` строка `Returned value was: {'rows': 5, 'unmatched_serials': []}` для суток с телеметрией.
 
 ### 4. Витрина в ClickHouse
 
@@ -198,11 +198,11 @@ docker compose exec airflow airflow dags list-runs -d reports_mart -o table
 ```bash
 CH="curl -s -u reports_api:reports_api_password http://localhost:8123/ --data-binary"
 $CH "SELECT report_date, rows_count FROM reports.mart_loaded_days FINAL ORDER BY report_date FORMAT PrettyCompact"
-$CH "SELECT username, prosthesis_serial, report_date, events_count, round(avg_response_ms, 1) AS avg_ms, slow_events_count FROM reports.user_prosthesis_daily FINAL WHERE username = 'prothetic1' ORDER BY report_date DESC, prosthesis_serial LIMIT 4 FORMAT PrettyCompact"
+$CH "SELECT username, prosthesis_serial, report_date, events_count, round(avg_response_ms, 1) AS avg_ms, slow_events_count FROM reports.user_report_daily FINAL WHERE username = 'prothetic1' ORDER BY report_date DESC, prosthesis_serial LIMIT 4 FORMAT PrettyCompact"
 $CH "SELECT count() FROM reports.crm_customers"
 ```
 
-Ожидаемый результат: в `mart_loaded_days` сутки с даты начала до вчерашних, для суток с телеметрией `rows_count` 5. У `prothetic1` строки по `BP-0001` и `BP-0002`, по 288 событий за полные сутки. Последний запрос завершается ошибкой `Code: 497` (ACCESS_DENIED): срез CRM пользователю reports-api недоступен.
+Ожидаемый результат: в `mart_loaded_days` сутки с даты начала до вчерашних, для суток с телеметрией `rows_count` 5. У `prothetic1` строки по `BP-0001` и `BP-0002`, по 288 событий за полные сутки. Последний запрос завершается ошибкой `Code: 497` (ACCESS_DENIED): реплика CRM пользователю reports-api недоступна.
 
 ### 5. Доступ к API без аутентификации
 
@@ -316,7 +316,7 @@ docker compose run --rm --entrypoint sh minio-init -c '
 ```bash
 docker compose exec clickhouse clickhouse-client -q "SYSTEM FLUSH LOGS"
 docker compose exec clickhouse clickhouse-client -q "
-  SELECT countIf(query LIKE '%FROM user_prosthesis_daily%') AS mart_reads,
+  SELECT countIf(query LIKE '%FROM user_report_daily%') AS mart_reads,
          countIf(query LIKE '%FROM mart_loaded_days%') AS state_reads
   FROM system.query_log
   WHERE user = 'reports_api' AND type = 'QueryFinish' AND event_time > now() - INTERVAL 2 MINUTE
@@ -365,3 +365,138 @@ curl -s -o /dev/null -D - "$URL" | grep -iE "^HTTP|x-cache-status"
 ```bash
 docker compose start minio
 ```
+
+## Задание 4. Повышение оперативности и стабильности работы CRM
+
+### 1. Автотесты
+
+```bash
+. .venv/bin/activate
+pip install -r tests/requirements.txt -r reports-api/requirements-dev.txt -r airflow/requirements-dev.txt
+pytest -q
+(cd airflow && pytest -q)
+(cd reports-api && pytest -q)
+```
+
+Ожидаемый результат: все команды завершаются строкой `passed` без `failed` и `error`.
+
+Что проверяют тесты:
+
+- `tests/` - у БД CRM логический WAL и предел удерживаемого WAL из `config/defaults.toml`; у Airflow нет подключения к БД CRM, роли ETL в CRM нет; роль Debezium с правом репликации и только SELECT на таблицы из `cdc_tables`, тот же пароль в коннекторе; публикация на эти таблицы и `REPLICA IDENTITY FULL`; конфигурация коннектора (слот, публикация, таблицы, исключение email и телефона, плоский JSON, признак удаления, сжатые топики); образы и параметры Kafka и Kafka Connect; регистрация коннектора PUT-запросом; таблицы Kafka в ClickHouse читают топики коннектора, их столбцы совпадают со столбцами таблиц CRM без исключенных и служебными полями; реплика на ReplacingMergeTree с версией и признаком удаления; ошибки разбора идут в отдельную таблицу; витрину пишет MaterializedView на вставку в `telemetry_daily`, столбцы представления совпадают со столбцами витрины; reports-api и его права переведены на новую витрину; диаграмма соответствует легенде.
+- `airflow/tests/` - проверка реплики CRM останавливает DAG, пока реплика пуста; в SQL DAG нет таблиц БД CRM; агрегаты телеметрии вставляются одним запросом без присоединения CRM; сутки отмечаются после сборки витрины; протезы без записи в CRM выводятся в журнал; порядок задач DAG.
+
+### 2. Запуск стенда
+
+Схема ClickHouse и параметры БД CRM изменились, контейнеры пересоздаются. БД Keycloak сохраняется, OTP настраивать заново не нужно.
+
+```bash
+docker compose down
+docker compose up -d --build
+docker compose ps -a crm-db kafka kafka-connect debezium-init clickhouse airflow reports-api
+docker compose logs debezium-init | tail -2
+```
+
+Ожидаемый результат: `crm-db`, `kafka`, `clickhouse` в состоянии `healthy`, `kafka-connect`, `airflow`, `reports-api` в состоянии `running`, `debezium-init` завершен с кодом 0 (`Exited (0)`). Последняя строка лога `debezium-init`: `connector crm-connector is running`.
+
+### 3. Коннектор, слот и топики
+
+```bash
+curl -s http://localhost:8083/connectors/crm-connector/status; echo
+docker compose exec crm-db psql -U crm_admin -d crm -c "select slot_name, plugin, active, wal_status from pg_replication_slots;"
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic crm.public.customers
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic crm.public.customers --from-beginning --max-messages 2
+```
+
+Ожидаемый результат:
+
+- у коннектора и задачи `"state":"RUNNING"`;
+- слот `debezium_crm`, плагин `pgoutput`, `active` = `t`, `wal_status` = `reserved`;
+- у топика `PartitionCount: 1` и `cleanup.policy=compact`;
+- два сообщения JSON со столбцами `id`, `username`, `full_name`, `country`, операцией `"r"` (начальный снимок), позицией в WAL, временем изменения и признаком удаления `"false"`. Полей `email` и `phone` нет.
+
+### 4. Реплика CRM в ClickHouse
+
+```bash
+CHC="docker compose exec clickhouse clickhouse-client -q"
+$CHC "SELECT customer_id, username, full_name, is_deleted FROM reports.crm_customers FINAL ORDER BY customer_id FORMAT PrettyCompact"
+$CHC "SELECT serial_number, customer_id, model, installed_at FROM reports.crm_prostheses FINAL ORDER BY serial_number FORMAT PrettyCompact"
+$CHC "SELECT count() FROM reports.crm_cdc_errors"
+```
+
+Ожидаемый результат: пять клиентов и шесть протезов, как в разделе 2 задания 2, `installed_at` - даты, а не числа. В таблице ошибок `0`.
+
+### 5. Изменения CRM доходят до ClickHouse
+
+```bash
+CRM="docker compose exec crm-db psql -U crm_admin -d crm -c"
+$CRM "insert into customers (username, full_name, email, country) values ('cdc.check', 'CDC Check', 'cdc@example.com', 'RU');"
+$CRM "insert into prostheses (serial_number, customer_id, model, limb_side, installed_at) select 'BP-0100', id, 'BionicHand S1', 'left', current_date from customers where username = 'cdc.check';"
+$CRM "update customers set full_name = 'CDC Check Updated' where username = 'cdc.check';"
+sleep 10
+$CHC "SELECT username, full_name, is_deleted FROM reports.crm_customers FINAL WHERE username = 'cdc.check' FORMAT PrettyCompact"
+$CHC "SELECT serial_number, installed_at FROM reports.crm_prostheses FINAL WHERE serial_number = 'BP-0100' FORMAT PrettyCompact"
+$CRM "delete from prostheses where serial_number = 'BP-0100'; delete from customers where username = 'cdc.check';"
+sleep 10
+$CHC "SELECT count() FROM reports.crm_customers FINAL WHERE username = 'cdc.check'"
+$CHC "SELECT full_name, is_deleted, version FROM reports.crm_customers WHERE username = 'cdc.check' ORDER BY version FORMAT PrettyCompact"
+```
+
+Ожидаемый результат: после вставки и изменения в реплике одна строка `cdc.check` с `CDC Check Updated` и `is_deleted` = 0, протез `BP-0100` с сегодняшней датой. После удаления запрос с FINAL возвращает `0`, а без FINAL видны версии строки по возрастанию позиции в WAL, последняя с `is_deleted` = 1.
+
+### 6. Витрина через MaterializedView
+
+```bash
+$CHC "SELECT name, engine FROM system.tables WHERE database = 'reports' ORDER BY name FORMAT PrettyCompact"
+docker compose exec airflow airflow dags list-runs -d reports_mart -o table | head -5
+$CHC "SELECT username, prosthesis_serial, report_date, events_count, slow_events_count FROM reports.user_report_daily FINAL WHERE username = 'prothetic1' ORDER BY report_date DESC, prosthesis_serial LIMIT 4 FORMAT PrettyCompact"
+```
+
+Ожидаемый результат:
+
+- в базе `reports`: `crm_customers_queue` и `crm_prostheses_queue` с движком `Kafka`; `crm_customers_consumer`, `crm_prostheses_consumer`, два потребителя ошибок и `user_report_daily_mv` с движком `MaterializedView`; `crm_customers`, `crm_prostheses`, `telemetry_daily`, `user_report_daily`, `mart_loaded_days` с движком `ReplacingMergeTree`; таблиц `user_prosthesis_daily` нет;
+- запуски DAG в состоянии `success`, в Graph задачи `check_crm_replica` и `load_telemetry` перед `build_mart`. Если DAG стартовал раньше, чем снимок CRM дошел до ClickHouse, в логе первой попытки `check_crm_replica` ошибка `CRM replica is empty`, следующая попытка успешна;
+- у `prothetic1` строки по `BP-0001` и `BP-0002`, по 288 событий за полные сутки.
+
+### 7. Отчет из новой витрины
+
+1. Войти в http://localhost:3000 под `prothetic1`, нажать Download Report. Ожидаемый результат: отчет по `BP-0001` и `BP-0002`. После пересоздания стенда версия данных новая, поэтому отчет собирается из витрины.
+2. Проверить, из какой таблицы читал reports-api:
+
+```bash
+$CHC "SYSTEM FLUSH LOGS"
+$CHC "SELECT countIf(query LIKE '%FROM user_report_daily%') AS new_mart, countIf(query LIKE '%FROM user_prosthesis_daily%') AS old_mart FROM system.query_log WHERE user = 'reports_api' AND type = 'QueryFinish' AND event_time > now() - INTERVAL 5 MINUTE FORMAT PrettyCompact"
+```
+
+Ожидаемый результат: `new_mart` не меньше 1, `old_mart` = 0.
+
+### 8. CRM не нагружается выгрузками
+
+```bash
+$CRM "select relname, seq_scan, idx_scan from pg_stat_user_tables order by relname;"
+DAY=$(python3 -c "import datetime; print(datetime.date.today() - datetime.timedelta(days=1))")
+docker compose exec airflow airflow tasks clear reports_mart -s "$DAY" -e "$DAY" -y
+```
+
+Дождаться состояния `success` у запуска за `$DAY` (`airflow dags list-runs`), затем:
+
+```bash
+$CRM "select relname, seq_scan, idx_scan from pg_stat_user_tables order by relname;"
+$CRM "select usename, application_name, backend_type, state from pg_stat_activity where usename = 'debezium';"
+```
+
+Ожидаемый результат: счетчики `seq_scan` и `idx_scan` таблиц `customers` и `prostheses` после полного перезапуска суток не изменились: DAG к CRM не обращается. С CRM соединен только процесс `walsender` пользователя `debezium`.
+
+### 9. Остановка Debezium не влияет на CRM
+
+```bash
+docker compose stop kafka-connect
+$CRM "update customers set full_name = 'Prothetic Two (renamed)' where username = 'prothetic2';"
+$CRM "select slot_name, active, wal_status from pg_replication_slots;"
+docker compose start kafka-connect
+sleep 60
+curl -s http://localhost:8083/connectors/crm-connector/status; echo
+$CHC "SELECT full_name FROM reports.crm_customers FINAL WHERE username = 'prothetic2'"
+$CRM "update customers set full_name = 'Prothetic Two' where username = 'prothetic2';"
+```
+
+Ожидаемый результат: изменение в CRM выполняется сразу (`UPDATE 1`), слот `active` = `f`, `wal_status` = `reserved`. После запуска Kafka Connect коннектор снова RUNNING без повторной регистрации (конфигурация хранится в Kafka), в реплике `Prothetic Two (renamed)`: изменение, сделанное во время остановки, не потеряно.
