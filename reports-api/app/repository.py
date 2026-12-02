@@ -1,6 +1,7 @@
 """Чтение готовой витрины отчетов из ClickHouse.
 
-Сервис не агрегирует сырые события: витрину заранее собирает DAG reports_mart,
+Сервис не агрегирует сырые события: витрину user_report_daily заполняет MaterializedView
+ClickHouse из суточных агрегатов телеметрии (DAG reports_mart) и реплики CRM (CDC),
 запрос отчета читает строки одного пользователя по префиксу первичного ключа.
 """
 
@@ -25,7 +26,7 @@ SELECT
     prosthesis_serial, prosthesis_model, customer_name, report_date,
     events_count, movement_counts, avg_response_ms, p95_response_ms, max_response_ms,
     slow_events_count, errors_count, avg_myo_amplitude_uv, min_battery_level, avg_battery_level
-FROM user_prosthesis_daily FINAL
+FROM user_report_daily FINAL
 WHERE username = {username:String}
   AND report_date BETWEEN {date_from:Date} AND {date_to:Date}
 ORDER BY prosthesis_serial, report_date
