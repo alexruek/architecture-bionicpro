@@ -65,7 +65,13 @@ mart_state_ttl_seconds = 60
 [crm_db]
 image = "postgres:14"
 database = "crm"
-etl_user = "etl_reader"
+# Захват изменений: логическая репликация, отдельная роль Debezium, публикация на таблицы отчетов.
+cdc_user = "debezium"
+publication = "dbz_crm"
+replication_slot = "debezium_crm"
+cdc_tables = ["public.customers", "public.prostheses"]
+# Предел WAL, который слот удерживает на диске CRM, если Debezium остановлен.
+max_slot_wal_keep_size = "1GB"
 
 [telemetry_db]
 image = "postgres:14"
@@ -78,7 +84,9 @@ http_url = "http://clickhouse:8123"
 database = "reports"
 etl_user = "airflow_etl"
 api_user = "reports_api"
-mart_table = "user_prosthesis_daily"
+mart_table = "user_report_daily"
+telemetry_daily_table = "telemetry_daily"
+errors_table = "crm_cdc_errors"
 loaded_days_table = "mart_loaded_days"
 stage_ttl_days = 90
 
@@ -107,3 +115,16 @@ public_url = "http://localhost:8090/reports"
 link_ttl_seconds = 300
 cache_valid_minutes = 60
 cache_max_size = "1g"
+
+[kafka]
+image = "apache/kafka:3.9.1"
+bootstrap_servers = "kafka:9092"
+
+[kafka_connect]
+image = "quay.io/debezium/connect:2.7.3.Final"
+init_image = "curlimages/curl:8.11.1"
+url = "http://kafka-connect:8083"
+host_port = 8083
+group_id = "bionicpro-connect"
+connector_name = "crm-connector"
+topic_prefix = "crm"
