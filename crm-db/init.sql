@@ -41,8 +41,19 @@ FROM (VALUES
 ) AS v (serial_number, username, model, limb_side, installed_at)
 JOIN customers c ON c.username = v.username;
 
--- Учетная запись ETL: только чтение, без права изменять данные CRM.
-CREATE ROLE etl_reader LOGIN PASSWORD 'etl_reader_password';
-GRANT CONNECT ON DATABASE crm TO etl_reader;
-GRANT USAGE ON SCHEMA public TO etl_reader;
-GRANT SELECT ON customers, prostheses TO etl_reader;
+-- Захват изменений (CDC) для отчетов. Массовых выгрузок из CRM нет: Debezium читает
+-- изменения из WAL через слот логической репликации, транзакции CRM не блокируются.
+
+-- В событиях удаления и изменения передается вся прежняя строка, а не только первичный ключ:
+-- в OLAP удаление попадает с логином и серийным номером.
+ALTER TABLE customers REPLICA IDENTITY FULL;
+ALTER TABLE prostheses REPLICA IDENTITY FULL;
+
+-- Публикацию создает администратор CRM: роли Debezium не нужны права владельца таблиц.
+CREATE PUBLICATION dbz_crm FOR TABLE customers, prostheses;
+
+-- Роль Debezium: репликация и чтение двух таблиц для начального снимка, без права изменять данные.
+CREATE ROLE debezium LOGIN REPLICATION PASSWORD 'debezium_password';
+GRANT CONNECT ON DATABASE crm TO debezium;
+GRANT USAGE ON SCHEMA public TO debezium;
+GRANT SELECT ON customers, prostheses TO debezium;

@@ -93,6 +93,18 @@ services:
   # Задание 2. Источники данных для отчетов, OLAP и ETL.
   crm-db:
     image: postgres:14
+    # Задание 4. Логическая репликация для Debezium. Слот не удерживает больше WAL, чем задано,
+    # если Debezium остановлен: диск CRM важнее непрерывности CDC.
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=4
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_slot_wal_keep_size=1GB
     environment:
       POSTGRES_DB: crm
       POSTGRES_USER: crm_admin
@@ -254,5 +266,57 @@ services:
     depends_on:
       minio:
         condition: service_healthy
+  # Задание 4. Захват изменений CRM: Debezium (Kafka Connect) публикует изменения в Kafka,
+  # ClickHouse читает топики движком Kafka.
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      # Топики создают Kafka Connect и коннектор с явными настройками, а не случайные клиенты.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      start_period: 20s
+      retries: 20
+  kafka-connect:
+    image: quay.io/debezium/connect:2.7.3.Final
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: bionicpro-connect
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: "1"
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      crm-db:
+        condition: service_healthy
+  debezium-init:
+    image: curlimages/curl:8.11.1
+    entrypoint: ["/bin/sh", "/debezium/register.sh"]
+    environment:
+      CONNECT_URL: http://kafka-connect:8083
+      CONNECTOR_NAME: crm-connector
+    volumes:
+      - ./debezium:/debezium:ro
+    depends_on:
+      kafka-connect:
+        condition: service_started
 volumes:
   minio_storage: {}
